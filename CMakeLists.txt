@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.21)
+project(MouseSwitch VERSION 2.3.0 LANGUAGES CXX RC)
+
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Use the x64 MSVC toolchain and Windows SDK.")
+endif()
+
+add_executable(MouseSwitch WIN32 main.cpp platform.cpp bolt.cpp process_monitor.cpp presence.cpp conditions.cpp rules_dialog.cpp condition_dialog.cpp MouseSwitch.rc)
+target_compile_features(MouseSwitch PRIVATE cxx_std_17)
+target_compile_definitions(MouseSwitch PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(MouseSwitch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(MouseSwitch PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive->)
+target_link_options(MouseSwitch PRIVATE /MANIFEST:NO)
+set_property(TARGET MouseSwitch PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_link_libraries(MouseSwitch PRIVATE advapi32 cfgmgr32 comctl32 gdi32 hid ole32 oleaut32 setupapi shell32 taskschd uuid wbemuuid windowsapp)

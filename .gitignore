@@ -1,0 +1,16 @@
+/build*/
+/out/
+/dist/
+/.vs/
+/CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.sln
+*.vcxproj*
+*.user
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exe
