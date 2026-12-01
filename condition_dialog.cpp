@@ -4,6 +4,7 @@
 #include "rules_dialog.hpp"
 
 #include <commctrl.h>
+#include <commdlg.h>
 #include <algorithm>
 #include <initializer_list>
 
@@ -11,7 +12,8 @@ namespace {
 
 constexpr auto title = L"MouseSwitch";
 constexpr const wchar_t* kinds[]{
-    L"全部满足（与）", L"任一满足（或）", L"取反（非）", L"进程正在运行", L"鼠标数量", L"始终满足"
+    L"全部满足（与）", L"任一满足（或）", L"取反（非）", L"进程正在运行", L"鼠标数量", L"始终满足",
+    L"游戏前台全屏", L"游戏正在全屏"
 };
 
 LRESULT Choice(HWND dialog, int id) { return SendDlgItemMessageW(dialog, id, CB_GETCURSEL, 0, 0); }
@@ -29,6 +31,10 @@ bool Group(ConditionKind kind) {
     return kind == ConditionKind::All || kind == ConditionKind::Any || kind == ConditionKind::Not;
 }
 
+bool UsesExecutable(ConditionKind kind) {
+    return kind == ConditionKind::Process || kind == ConditionKind::Fullscreen || kind == ConditionKind::AnyFullscreen;
+}
+
 void EnableSources(HWND dialog) {
     EnableWindow(GetDlgItem(dialog, IDC_SOURCES), Choice(dialog, IDC_SCOPE) != static_cast<int>(LinkScope::All));
 }
@@ -37,16 +43,48 @@ void Info(HWND dialog, const wchar_t* message) {
     MessageBoxW(dialog, message, title, MB_OK | MB_ICONINFORMATION);
 }
 
+void ChooseExecutable(HWND dialog) {
+    wchar_t file[32768]{};
+    OPENFILENAMEW chooser{sizeof(chooser)};
+    chooser.hwndOwner = dialog;
+    chooser.lpstrFilter = L"可执行文件 (*.exe)\0*.exe\0\0";
+    chooser.lpstrFile = file;
+    chooser.nMaxFile = ARRAYSIZE(file);
+    chooser.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&chooser)) return;
+    wchar_t existing[2049]{};
+    GetDlgItemTextW(dialog, IDC_PROCESSES, existing, ARRAYSIZE(existing));
+    std::wstring names(existing);
+    if (!names.empty()) names += L", ";
+    names += file + chooser.nFileOffset;
+    if (auto parsed = ParseProcesses(std::move(names)); parsed && !parsed->empty()) {
+        const auto list = JoinProcesses(*parsed);
+        if (list.size() <= 2048) {
+            SetDlgItemTextW(dialog, IDC_PROCESSES, list.c_str());
+            return;
+        }
+    }
+    Info(dialog, L"无法添加这个 EXE。请检查已有的文件名和列表长度。");
+}
+
 INT_PTR CALLBACK ProcessDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_INITDIALOG) {
         const auto node = reinterpret_cast<Condition*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        if (node->kind == ConditionKind::Fullscreen) {
+            SetWindowTextW(dialog, L"游戏前台全屏");
+            SetDlgItemTextW(dialog, IDC_PROCESS_PROMPT, L"以下任一游戏窗口位于前台且覆盖整个屏幕(&P)");
+        } else if (node->kind == ConditionKind::AnyFullscreen) {
+            SetWindowTextW(dialog, L"游戏正在全屏");
+            SetDlgItemTextW(dialog, IDC_PROCESS_PROMPT, L"以下任一游戏窗口覆盖整个屏幕，允许切到后台(&P)");
+        }
         SendDlgItemMessageW(dialog, IDC_PROCESSES, EM_SETLIMITTEXT, 2048, 0);
         SetDlgItemTextW(dialog, IDC_PROCESSES, JoinProcesses(node->processes).c_str());
         return TRUE;
     }
     if (message != WM_COMMAND) return FALSE;
     if (LOWORD(wParam) == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (LOWORD(wParam) == IDC_CHOOSE_EXE) { ChooseExecutable(dialog); return TRUE; }
     if (LOWORD(wParam) != IDOK) return FALSE;
     wchar_t names[2049]{};
     GetDlgItemTextW(dialog, IDC_PROCESSES, names, ARRAYSIZE(names));
@@ -208,7 +246,7 @@ void RefreshTree(HWND tree, TreeEditor& state, const Path& selected) {
 }
 
 bool EditNode(HWND dialog, const TreeEditor& state, Condition& node) {
-    if (node.kind == ConditionKind::Process)
+    if (UsesExecutable(node.kind))
         return DialogBoxParamW(state.instance, MAKEINTRESOURCEW(IDD_CONDITION_PROCESS), dialog,
             ProcessDialog, reinterpret_cast<LPARAM>(&node)) == IDOK;
     if (node.kind == ConditionKind::MouseCount) {
@@ -297,7 +335,7 @@ void TreeAction(HWND dialog, TreeEditor& state, int control) {
             Info(dialog, L"条件分组已达到最大嵌套层数。");
             return;
         }
-        if ((kind == ConditionKind::Process || kind == ConditionKind::MouseCount) &&
+        if ((UsesExecutable(kind) || kind == ConditionKind::MouseCount) &&
             !EditNode(dialog, state, added)) return;
         parent.children.push_back(std::move(added));
         path.push_back(parent.children.size() - 1);

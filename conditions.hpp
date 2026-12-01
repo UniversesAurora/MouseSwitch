@@ -12,7 +12,7 @@ struct SourceRef {
 };
 
 enum class Truth { Unknown, False, True };
-enum class ConditionKind { All, Any, Not, Process, MouseCount, Always };
+enum class ConditionKind { All, Any, Not, Process, MouseCount, Always, Fullscreen, AnyFullscreen };
 enum class MouseMetric { Online, Offline, Usable };
 enum class CountComparison { AtLeast, AtMost, Exactly, All };
 

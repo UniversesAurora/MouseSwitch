@@ -19,6 +19,8 @@ bool ValidNode(const Condition& node, size_t depth, size_t& nodes) {
         if (node.children.size() != 1) return false;
         break;
     case ConditionKind::Process:
+    case ConditionKind::Fullscreen:
+    case ConditionKind::AnyFullscreen:
         return !node.processes.empty();
     case ConditionKind::MouseCount:
         return node.scope != LinkScope::Include || !node.sources.empty();
@@ -40,6 +42,8 @@ void WriteNode(std::wostream& stream, const Condition& node) {
         for (const auto& child : node.children) WriteNode(stream, child);
         break;
     case ConditionKind::Process:
+    case ConditionKind::Fullscreen:
+    case ConditionKind::AnyFullscreen:
         stream << std::quoted(JoinProcesses(node.processes)) << L' ';
         break;
     case ConditionKind::MouseCount:
@@ -57,7 +61,7 @@ void WriteNode(std::wostream& stream, const Condition& node) {
 bool ReadNode(std::wistream& stream, Condition& node, size_t depth, size_t& nodes) {
     if (depth >= maxConditionDepth || ++nodes > maxConditionNodes) return false;
     int kind = 0;
-    if (!(stream >> kind) || kind < 0 || kind > static_cast<int>(ConditionKind::Always)) return false;
+    if (!(stream >> kind) || kind < 0 || kind > static_cast<int>(ConditionKind::AnyFullscreen)) return false;
     node.kind = static_cast<ConditionKind>(kind);
     switch (node.kind) {
     case ConditionKind::All:
@@ -73,7 +77,9 @@ bool ReadNode(std::wistream& stream, Condition& node, size_t depth, size_t& node
         }
         break;
     }
-    case ConditionKind::Process: {
+    case ConditionKind::Process:
+    case ConditionKind::Fullscreen:
+    case ConditionKind::AnyFullscreen: {
         std::wstring names;
         if (!(stream >> std::quoted(names))) return false;
         auto parsed = ParseProcesses(std::move(names));
@@ -112,6 +118,8 @@ Truth EvaluateCondition(const Condition& node, const std::function<Truth(const C
     case ConditionKind::Always:
         return Truth::True;
     case ConditionKind::Process:
+    case ConditionKind::Fullscreen:
+    case ConditionKind::AnyFullscreen:
     case ConditionKind::MouseCount:
         return fact(node);
     case ConditionKind::Not: {
@@ -193,6 +201,10 @@ std::wstring ConditionLabel(const Condition& node) {
     case ConditionKind::Not: return L"取反（非）";
     case ConditionKind::Process:
         return node.processes.empty() ? L"任一进程正在运行" : L"正在运行 · " + JoinProcesses(node.processes);
+    case ConditionKind::Fullscreen:
+        return L"游戏前台全屏 · " + JoinProcesses(node.processes);
+    case ConditionKind::AnyFullscreen:
+        return L"游戏正在全屏 · " + JoinProcesses(node.processes);
     case ConditionKind::MouseCount: {
         const wchar_t* metrics[]{L"在线", L"离线", L"可用"};
         const wchar_t* comparisons[]{L"至少", L"至多", L"正好"};

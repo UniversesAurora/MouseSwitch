@@ -5,6 +5,7 @@
 #include <vector>
 #include <memory>
 #include <functional>
+#include <optional>
 
 struct BoltMouse {
     BYTE slot;
@@ -15,6 +16,7 @@ struct BoltMouse {
 };
 
 std::vector<BoltMouse> BoltPairedMice(DEVINST receiver, bool readConnection);
+std::optional<BoltMouse> BoltPairedMouse(DEVINST receiver, BYTE slot);
 std::wstring BoltMouseName(DEVINST receiver);
 std::wstring FormatBoltMouseNames(const std::vector<BoltMouse>& mice);
 

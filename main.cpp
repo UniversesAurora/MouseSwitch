@@ -1,4 +1,6 @@
 #include "platform.hpp"
+#include "diagnostics.hpp"
+#include "fullscreen.hpp"
 #include "process_monitor.hpp"
 #include "presence.hpp"
 #include "rules_dialog.hpp"
@@ -21,6 +23,7 @@ constexpr UINT showSettings = WM_APP + 2;
 constexpr UINT processEvent = WM_APP + 3;
 constexpr UINT presenceEvent = WM_APP + 4;
 constexpr UINT refreshDevices = WM_APP + 5;
+constexpr UINT fullscreenEvent = WM_APP + 6;
 constexpr UINT trayId = 1;
 constexpr GUID mouseInterface{0x378de44c, 0x56ef, 0x11d1, {0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd}};
 enum MenuItem : UINT { Settings = 1, Automatic, Startup, Exit, FirstMouse = 100 };
@@ -28,7 +31,31 @@ enum MenuItem : UINT { Settings = 1, Automatic, Startup, Exit, FirstMouse = 100 
 struct DeviceAction {
     Mouse mouse;
     Action action;
+    bool waitingForDevice = false;
 };
+
+const wchar_t* ActionLabel(Action action) {
+    constexpr const wchar_t* labels[]{L"保持", L"启用", L"禁用"};
+    return labels[static_cast<int>(action)];
+}
+
+const wchar_t* InputLabel(MouseState state) {
+    constexpr const wchar_t* labels[]{L"已启用", L"已禁用", L"未连接", L"状态不可用", L"部分启用"};
+    return labels[static_cast<int>(state)];
+}
+
+const wchar_t* TruthLabel(Truth truth) {
+    constexpr const wchar_t* labels[]{L"未知", L"不满足", L"满足"};
+    return labels[static_cast<int>(truth)];
+}
+
+void LogMouseAction(const wchar_t* origin, const Mouse& mouse, Action action, MouseState before,
+        const std::wstring& error) {
+    const auto after = ReadMouseGroup(mouse.id);
+    LogEvent(std::wstring(origin) + L" · " + mouse.name + L" · 请求" + ActionLabel(action) +
+        L" · 执行前 " + InputLabel(before) + L" · 执行后 " + InputLabel(after) +
+        (error.empty() ? L" · Windows 返回成功" : L" · 失败 " + error));
+}
 
 bool ContainsName(const std::vector<std::wstring>& names, const std::wstring& name) {
     return std::any_of(names.begin(), names.end(), [&](const auto& item) { return EqualName(item, name); });
@@ -40,9 +67,14 @@ void AddWatchedNames(std::vector<std::wstring>& watched, const std::vector<std::
     }
 }
 
-void CollectWatchedNames(std::vector<std::wstring>& watched, const Condition& node) {
+void CollectWatchedNames(std::vector<std::wstring>& watched, std::vector<std::wstring>& games,
+        const Condition& node) {
     if (node.kind == ConditionKind::Process) AddWatchedNames(watched, node.processes);
-    for (const auto& child : node.children) CollectWatchedNames(watched, child);
+    if (node.kind == ConditionKind::Fullscreen || node.kind == ConditionKind::AnyFullscreen) {
+        AddWatchedNames(games, node.processes);
+        AddWatchedNames(watched, node.processes);
+    }
+    for (const auto& child : node.children) CollectWatchedNames(watched, games, child);
 }
 
 std::wstring MenuText(const std::wstring& name) {
@@ -144,6 +176,7 @@ private:
     void ProcessEvents();
     void MonitorFailed();
     void LinkChanges();
+    void ObserveRuleTargets();
     void QueueAction(const Rule& rule, Action action);
     void ApplyPending();
     bool RuleRunning(const Rule& rule) const;
@@ -161,6 +194,7 @@ private:
     bool processSnapshotReady_ = false;
     Config config_ = LoadConfig();
     ProcessMonitor monitor_;
+    FullscreenMonitor fullscreen_;
     PresenceMonitor presence_;
     std::vector<LinkState> ruleLinks_;
     std::vector<std::wstring> watched_;
@@ -168,6 +202,8 @@ private:
     std::vector<bool> ruleRunning_;
     std::vector<DeviceAction> pending_;
     std::vector<Action> decisions_;
+    std::vector<std::wstring> conditionLog_;
+    std::vector<std::pair<Mouse, MouseState>> observedTargets_;
     std::vector<std::vector<Action>> conditionHistory_;
     std::wstring lastError_;
 };
@@ -194,7 +230,10 @@ bool TrayApp::Start(bool openSettings) {
     deviceNotification_ = RegisterDeviceNotificationW(window_, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     AddIcon();
+    LogEvent(L"MouseSwitch 启动 · PID " + std::to_wstring(GetCurrentProcessId()));
+    if (!deviceNotification_) LogEvent(L"鼠标设备通知注册失败");
     presence_.Start(window_, presenceEvent);
+    presence_.Drain();
     StartMonitoring();
     if (openSettings) PostMessageW(window_, showSettings, 0, 0);
     return true;
@@ -223,29 +262,44 @@ bool TrayApp::RuleRunning(const Rule& rule) const {
 
 void TrayApp::StartMonitoring() {
     monitor_.Stop();
+    fullscreen_.Stop();
     watched_.clear();
     running_.clear();
     ruleRunning_.assign(config_.rules.size(), false);
     ruleLinks_.assign(config_.rules.size(), LinkState::Unknown);
+    conditionLog_.assign(config_.rules.size(), {});
+    observedTargets_.clear();
     decisions_.clear();
     conditionHistory_.clear();
     pending_.clear();
     lastError_.clear();
     monitorAvailable_ = true;
     processSnapshotReady_ = false;
+    LogEvent(std::wstring(L"自动规则 · ") + (config_.automatic ? L"启用" : L"暂停") +
+        L" · 规则数 " + std::to_wstring(config_.rules.size()));
     if (!config_.automatic) return;
+    std::vector<std::wstring> games;
     for (const auto& rule : config_.rules) {
+        if (std::none_of(observedTargets_.begin(), observedTargets_.end(), [&](const auto& target) {
+                return SameMouse(target.first.id, rule.mouse.id);
+            })) observedTargets_.emplace_back(rule.mouse, MouseState::Unavailable);
         if (rule.trigger == Trigger::Process) AddWatchedNames(watched_, rule.processes);
-        if (rule.trigger == Trigger::Condition) CollectWatchedNames(watched_, rule.condition);
+        if (rule.trigger == Trigger::Condition) CollectWatchedNames(watched_, games, rule.condition);
     }
+    ObserveRuleTargets();
+    fullscreen_.Start(window_, fullscreenEvent, std::move(games));
     StartProcessMonitor();
+    fullscreen_.UpdateProcesses(running_, processSnapshotReady_);
     LinkChanges();
 }
 
 void TrayApp::StartProcessMonitor() {
     if (watched_.empty()) return;
     monitorAvailable_ = monitor_.Start(window_, processEvent, watched_);
-    if (!monitorAvailable_) return;
+    if (!monitorAvailable_) {
+        LogEvent(L"进程通知订阅失败 · " + JoinProcesses(watched_));
+        return;
+    }
     auto existing = FindRunningProcesses(watched_);
     if (!existing) {
         MonitorFailed();
@@ -259,14 +313,22 @@ void TrayApp::StartProcessMonitor() {
         }
     }
     processSnapshotReady_ = true;
+    std::vector<std::wstring> runningNames;
+    for (const auto& process : running_) {
+        if (!ContainsName(runningNames, process.name)) runningNames.push_back(process.name);
+    }
+    LogEvent(L"进程监听 · " + JoinProcesses(watched_) + L" · 当前运行 " +
+        (runningNames.empty() ? L"无" : JoinProcesses(runningNames)));
     for (size_t i = 0; i < config_.rules.size(); ++i)
         ruleRunning_[i] = RuleRunning(config_.rules[i]);
 }
 
 void TrayApp::MonitorFailed() {
+    LogEvent(L"进程监听已中断或无法读取进程状态");
     monitor_.Stop();
     monitorAvailable_ = false;
     processSnapshotReady_ = false;
+    fullscreen_.UpdateProcesses(running_, processSnapshotReady_);
     conditionHistory_.clear();
     decisions_.clear();
     pending_.clear();
@@ -276,10 +338,29 @@ void TrayApp::MonitorFailed() {
 
 void TrayApp::ProcessEvents() {
     bool failed = false;
-    auto events = monitor_.Drain(failed);
+    bool snapshotRequired = false;
+    auto events = monitor_.Drain(failed, snapshotRequired);
     if (failed) {
         MonitorFailed();
         return;
+    }
+    if (snapshotRequired) {
+        LogEvent(L"内核进程通知报告事件缺失 · 重新核对进程");
+        const auto current = FindRunningProcesses(watched_);
+        if (!current) {
+            MonitorFailed();
+            return;
+        }
+        const auto contains = [](const auto& list, const auto& process) {
+            return std::any_of(list.begin(), list.end(), [&](const auto& item) {
+                return item.pid == process.pid && EqualName(item.name, process.name);
+            });
+        };
+        events.clear();
+        for (const auto& process : running_)
+            if (!contains(*current, process)) events.push_back({false, process, ProcessEventSource::Snapshot});
+        for (const auto& process : *current)
+            if (!contains(running_, process)) events.push_back({true, process, ProcessEventSource::Snapshot});
     }
     if (!events.empty()) conditionHistory_.clear();
     for (const auto& event : events) {
@@ -300,6 +381,11 @@ void TrayApp::ProcessEvents() {
             if (active == running_.end() || !EqualName(active->name, process.name)) continue;
             running_.erase(active);
         }
+        constexpr const wchar_t* startLabels[]{L"进程启动（WMI） · ", L"进程启动（ETW） · ",
+            L"前台窗口确认进程 · ", L"进程快照确认启动 · "};
+        const auto eventLabel = event.started ? startLabels[static_cast<int>(event.source)] : L"进程退出 · ";
+        LogEvent(std::wstring(eventLabel) + process.name +
+            L" · PID " + std::to_wstring(process.pid));
 
         for (size_t i = 0; i < config_.rules.size(); ++i) {
             const auto& rule = config_.rules[i];
@@ -311,6 +397,7 @@ void TrayApp::ProcessEvents() {
         }
         ApplyPending();
     }
+    if (!events.empty()) fullscreen_.UpdateProcesses(running_, processSnapshotReady_);
     ReconcileConditions();
     ApplyPending();
 }
@@ -324,8 +411,23 @@ void TrayApp::QueueAction(const Rule& rule, Action action) {
     auto prior = std::find_if(pending_.begin(), pending_.end(), [&](const auto& item) {
         return SameMouse(item.mouse.id, rule.mouse.id);
     });
+    constexpr const wchar_t* triggers[]{L"进程", L"连接", L"条件"};
+    LogEvent(std::wstring(L"自动规则入队 · ") + triggers[static_cast<int>(rule.trigger)] +
+        L" · " + rule.mouse.name + L" · " + ActionLabel(action));
     if (prior == pending_.end()) pending_.push_back({rule.mouse, action});
-    else prior->action = action;
+    else {
+        prior->action = action;
+        prior->waitingForDevice = false;
+    }
+}
+
+void TrayApp::ObserveRuleTargets() {
+    for (auto& [mouse, known] : observedTargets_) {
+        const auto state = ReadMouseGroup(mouse.id);
+        if (state == known) continue;
+        known = state;
+        LogEvent(L"Windows 输入状态 · " + mouse.name + L" · " + InputLabel(state));
+    }
 }
 
 void TrayApp::LinkChanges() {
@@ -352,7 +454,8 @@ void TrayApp::ReconcileConditions() {
         bool matched = false;
     };
     std::vector<Decision> choices;
-    for (const auto& rule : config_.rules) {
+    for (size_t index = 0; index < config_.rules.size(); ++index) {
+        const auto& rule = config_.rules[index];
         if (rule.trigger != Trigger::Condition) continue;
         auto entry = std::find_if(choices.begin(), choices.end(), [&](const auto& test) {
             return SameMouse(rule.mouse.id, test.rule->mouse.id);
@@ -361,16 +464,31 @@ void TrayApp::ReconcileConditions() {
             choices.push_back({&rule});
             entry = choices.end() - 1;
         }
-        if (entry->matched) continue;
+        if (entry->matched) {
+            conditionLog_[index].clear();
+            continue;
+        }
+        std::wstring facts;
         const auto outcome = EvaluateCondition(rule.condition, [&](const Condition& condition) {
+            auto result = Truth::Unknown;
             if (condition.kind == ConditionKind::MouseCount)
-                return presence_.EvaluateMouseCondition(rule.mouse, condition);
-            if (!processSnapshotReady_) return Truth::Unknown;
-            const auto running = std::any_of(running_.begin(), running_.end(), [&](const auto& process) {
-                return ContainsName(condition.processes, process.name);
-            });
-            return running ? Truth::True : Truth::False;
+                result = presence_.EvaluateMouseCondition(rule.mouse, condition);
+            else if (condition.kind == ConditionKind::Fullscreen || condition.kind == ConditionKind::AnyFullscreen)
+                result = fullscreen_.Evaluate(condition.processes, condition.kind == ConditionKind::Fullscreen);
+            else if (processSnapshotReady_) {
+                const auto running = std::any_of(running_.begin(), running_.end(), [&](const auto& process) {
+                    return ContainsName(condition.processes, process.name);
+                });
+                result = running ? Truth::True : Truth::False;
+            }
+            facts += L" · " + ConditionLabel(condition) + L" = " + TruthLabel(result);
+            return result;
         });
+        auto description = std::wstring(TruthLabel(outcome)) + L" · 动作 " + ActionLabel(rule.onStart) + facts;
+        if (conditionLog_[index] != description) {
+            LogEvent(L"条件规则 " + std::to_wstring(index + 1) + L" · " + rule.mouse.name + L" · " + description);
+            conditionLog_[index] = std::move(description);
+        }
         if (outcome != Truth::True) continue;
         *entry = {&rule, rule.onStart, true};
     }
@@ -385,6 +503,7 @@ void TrayApp::ReconcileConditions() {
         conditionHistory_.size() >= 32) {
         for (const auto& choice : choices) DiscardPending(choice.rule->mouse);
         lastError_ = L"条件规则相互触发，本轮自动切换已暂停";
+        LogEvent(lastError_);
         return;
     }
     conditionHistory_.push_back(next);
@@ -397,9 +516,11 @@ void TrayApp::ReconcileConditions() {
 }
 
 void TrayApp::DiscardPending(const Mouse& mouse) {
+    const auto count = pending_.size();
     pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const auto& item) {
         return SameMouse(item.mouse.id, mouse.id);
     }), pending_.end());
+    if (pending_.size() != count) LogEvent(L"取消待执行动作 · " + mouse.name);
 }
 
 void TrayApp::ApplyPending() {
@@ -408,10 +529,15 @@ void TrayApp::ApplyPending() {
     for (auto action = pending_.begin(); action != pending_.end(); ) {
         const auto status = ReadMouseGroup(action->mouse.id);
         if (status == MouseState::Missing) {
+            if (!action->waitingForDevice) {
+                action->waitingForDevice = true;
+                LogEvent(L"等待设备 · " + action->mouse.name + L" · " + ActionLabel(action->action));
+            }
             ++action;
             continue;
         }
         const auto error = ChangeMouseGroup(action->mouse.id, action->action == Action::Enable);
+        LogMouseAction(L"自动执行", action->mouse, action->action, status, error);
         if (!error.empty()) lastError_ = action->mouse.name + L" · " + error;
         action = pending_.erase(action);
     }
@@ -422,6 +548,7 @@ void TrayApp::Manual(const Mouse& mouse) {
     const auto status = ReadMouseGroup(mouse.id);
     if (status == MouseState::Missing || status == MouseState::Unavailable) return;
     const auto error = ChangeMouseGroup(mouse.id, status == MouseState::Disabled);
+    LogMouseAction(L"手动执行", mouse, status == MouseState::Disabled ? Action::Enable : Action::Disable, status, error);
     if (!error.empty()) {
         MessageBoxW(window_, error.c_str(), title, MB_OK | MB_ICONERROR);
         return;
@@ -585,6 +712,14 @@ LRESULT CALLBACK TrayApp::HandleMessage(HWND window, UINT message, WPARAM wParam
     case processEvent:
         app->ProcessEvents();
         return 0;
+    case fullscreenEvent:
+    case WM_DISPLAYCHANGE:
+        if (app->fullscreen_.Refresh()) {
+            app->conditionHistory_.clear();
+            app->ReconcileConditions();
+            app->ApplyPending();
+        }
+        return 0;
 
     case presenceEvent:
         if (app->presence_.Drain()) {
@@ -604,6 +739,7 @@ LRESULT CALLBACK TrayApp::HandleMessage(HWND window, UINT message, WPARAM wParam
                 });
             if (!same) app->conditionHistory_.clear();
         }
+        app->ObserveRuleTargets();
         app->LinkChanges();
         app->ApplyPending();
         return 0;
@@ -615,6 +751,8 @@ LRESULT CALLBACK TrayApp::HandleMessage(HWND window, UINT message, WPARAM wParam
         }
         return TRUE;
     case WM_DESTROY: {
+        LogEvent(L"MouseSwitch 退出");
+        app->fullscreen_.Stop();
         app->monitor_.Stop();
         app->presence_.Stop();
         if (app->deviceNotification_) UnregisterDeviceNotification(app->deviceNotification_);

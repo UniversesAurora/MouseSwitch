@@ -8,9 +8,12 @@ struct RunningProcess {
     std::wstring name;
 };
 
+enum class ProcessEventSource { Wmi, Kernel, Foreground, Snapshot };
+
 struct ProcessEvent {
     bool started;
     RunningProcess process;
+    ProcessEventSource source = ProcessEventSource::Wmi;
 };
 
 class ProcessMonitor {
@@ -20,7 +23,7 @@ public:
     bool Start(HWND window, UINT message, const std::vector<std::wstring>& names);
     void Stop();
     bool WatchExit(const RunningProcess& process);
-    std::vector<ProcessEvent> Drain(bool& failed);
+    std::vector<ProcessEvent> Drain(bool& failed, bool& snapshotRequired);
 
 private:
     struct Subscription;

@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <setupapi.h>
 #include "bolt.hpp"
+#include "diagnostics.hpp"
 #include <hidsdi.h>
 #include <hidpi.h>
 #include <algorithm>
@@ -110,6 +111,23 @@ struct Io {
 
 enum class Reply { Missing, Found, Timeout };
 
+bool SendBoltReport(const Endpoints& endpoints, const std::array<BYTE, 7>& packet) {
+    const auto shortReport = std::find_if(endpoints.begin(), endpoints.end(),
+        [](const auto& endpoint) { return endpoint->output == 7; });
+    if (shortReport == endpoints.end()) return false;
+    Io write((*shortReport)->file);
+    if (!write.request.hEvent) return false;
+    std::copy(packet.begin(), packet.end(), write.data.begin());
+    DWORD bytes = 0;
+    if (!WriteFile(write.file, write.data.data(), (*shortReport)->output, &bytes, &write.request)) {
+        if (GetLastError() != ERROR_IO_PENDING) return false;
+        write.pending = true;
+        if (WaitForSingleObject(write.request.hEvent, 100) != WAIT_OBJECT_0 || !write.Finish(bytes))
+            return false;
+    }
+    return bytes == packet.size();
+}
+
 template<class Classify>
 Reply Exchange(const Endpoints& endpoints, const std::array<BYTE, 7>& packet, DWORD timeout,
         std::array<BYTE, 64>& response, Classify classify) {
@@ -124,21 +142,7 @@ Reply Exchange(const Endpoints& endpoints, const std::array<BYTE, 7>& packet, DW
             reads[count++] = std::move(read);
         }
     }
-    if (count == 0) return Reply::Timeout;
-
-    const auto shortReport = std::find_if(endpoints.begin(), endpoints.end(),
-        [](const auto& endpoint) { return endpoint->output == 7; });
-    if (shortReport == endpoints.end()) return Reply::Timeout;
-    Io write((*shortReport)->file);
-    if (!write.request.hEvent) return Reply::Timeout;
-    std::copy(packet.begin(), packet.end(), write.data.begin());
-    DWORD bytes = 0;
-    if (!WriteFile(write.file, write.data.data(), (*shortReport)->output, &bytes, &write.request)) {
-        if (GetLastError() != ERROR_IO_PENDING) return Reply::Timeout;
-        write.pending = true;
-        if (WaitForSingleObject(write.request.hEvent, 100) != WAIT_OBJECT_0 || !write.Finish(bytes))
-            return Reply::Timeout;
-    }
+    if (!count || !SendBoltReport(endpoints, packet)) return Reply::Timeout;
 
     const auto deadline = GetTickCount64() + timeout;
     while (GetTickCount64() < deadline) {
@@ -147,6 +151,7 @@ Reply Exchange(const Endpoints& endpoints, const std::array<BYTE, 7>& packet, DW
         const auto signaled = WaitForMultipleObjects(count, signals.data(), FALSE, static_cast<DWORD>(remaining));
         if (signaled >= count) break;
         auto& read = *reads[signaled];
+        DWORD bytes = 0;
         if (read.Finish(bytes) && bytes >= 7) {
             const auto result = classify(read.data, bytes);
             if (result != Reply::Timeout) {
@@ -171,6 +176,29 @@ Reply ReadBoltRegister(const Endpoints& endpoints, BYTE subregister, BYTE part,
             if (data[2] == 0x83 && data[3] == 0xb5 && data[4] == subregister) return Reply::Found;
             return Reply::Timeout;
         });
+}
+
+Reply ReadBoltMouse(const Endpoints& endpoints, BYTE slot, BoltMouse& mouse) {
+    std::array<BYTE, 64> reply{};
+    const auto result = ReadBoltRegister(endpoints, 0x50 + slot, 0, reply);
+    if (result != Reply::Found) return result;
+    const auto type = reply[5] & 0x0f;
+    if (type != 2 && type != 8) return Reply::Missing;
+    const USHORT product = static_cast<USHORT>(reply[6] | (reply[7] << 8));
+    const DWORD serial = static_cast<DWORD>(reply[8]) |
+        (static_cast<DWORD>(reply[9]) << 8) | (static_cast<DWORD>(reply[10]) << 16) |
+        (static_cast<DWORD>(reply[11]) << 24);
+    if (ReadBoltRegister(endpoints, 0x60 + slot, 1, reply) != Reply::Found || reply[5] != 1)
+        return Reply::Missing;
+    const auto length = std::min<size_t>(reply[6], 13);
+    std::wstring name;
+    for (size_t n = 0; n < length && reply[7 + n] >= 32 && reply[7 + n] <= 126; ++n)
+        name.push_back(static_cast<wchar_t>(reply[7 + n]));
+    if (name.size() != length) return Reply::Missing;
+    while (!name.empty() && name.back() == L' ') name.pop_back();
+    if (name.empty()) return Reply::Missing;
+    mouse = {slot, product, serial, std::move(name), LinkState::Unknown};
+    return Reply::Found;
 }
 
 LinkState PingBoltMouse(const Endpoints& endpoints, BYTE slot) {
@@ -245,26 +273,31 @@ std::vector<BoltMouse> BoltPairedMice(DEVINST receiver, bool readConnection) {
     if (endpoints.empty()) return {};
     std::vector<BoltMouse> mice;
     for (BYTE slot = 1; slot <= 6; ++slot) {
-        std::array<BYTE, 64> reply{};
-        auto result = ReadBoltRegister(endpoints, 0x50 + slot, 0, reply);
+        BoltMouse mouse{};
+        const auto result = ReadBoltMouse(endpoints, slot, mouse);
         if (result == Reply::Timeout) break;
-        if (result != Reply::Found || ((reply[5] & 0x0f) != 2 && (reply[5] & 0x0f) != 8)) continue;
-        const USHORT product = static_cast<USHORT>(reply[6] | (reply[7] << 8));
-        const DWORD serial = static_cast<DWORD>(reply[8]) |
-            (static_cast<DWORD>(reply[9]) << 8) | (static_cast<DWORD>(reply[10]) << 16) |
-            (static_cast<DWORD>(reply[11]) << 24);
-        if (ReadBoltRegister(endpoints, 0x60 + slot, 1, reply) != Reply::Found || reply[5] != 1) continue;
-        const auto length = std::min<size_t>(reply[6], 13);
-        std::wstring name;
-        for (size_t n = 0; n < length && reply[7 + n] >= 32 && reply[7 + n] <= 126; ++n)
-            name.push_back(static_cast<wchar_t>(reply[7 + n]));
-        if (name.size() != length) continue;
-        while (!name.empty() && name.back() == L' ') name.pop_back();
-        if (name.empty()) continue;
-        const auto state = readConnection ? PingBoltMouse(endpoints, slot) : LinkState::Unknown;
-        mice.push_back({slot, product, serial, std::move(name), state});
+        if (result != Reply::Found) continue;
+        if (readConnection) mouse.state = PingBoltMouse(endpoints, slot);
+        mice.push_back(std::move(mouse));
+    }
+    if (readConnection) {
+        for (auto& mouse : mice) {
+            if (mouse.state != LinkState::Unknown) continue;
+            LogEvent(L"Bolt 状态首次读取未确认 · " + mouse.name + L" · 槽位 " +
+                std::to_wstring(mouse.slot) + L" · 补查一次");
+            mouse.state = PingBoltMouse(endpoints, mouse.slot);
+        }
     }
     return mice;
+}
+
+std::optional<BoltMouse> BoltPairedMouse(DEVINST receiver, BYTE slot) {
+    if (slot < 1 || slot > 6) return std::nullopt;
+    const auto endpoints = OpenReceiver(receiver);
+    BoltMouse mouse{};
+    if (endpoints.empty() || ReadBoltMouse(endpoints, slot, mouse) != Reply::Found)
+        return std::nullopt;
+    return mouse;
 }
 
 std::wstring BoltMouseName(DEVINST receiver) {
@@ -305,7 +338,10 @@ struct ReceiverLinkMonitor::State {
             onLink({});
             return;
         }
-        if (protocol == ReceiverProtocol::MchoseA5) {
+        if (protocol == ReceiverProtocol::Bolt) {
+            // Request current link notifications after the receiver reads have been armed.
+            SendBoltReport(endpoints, {0x10, 0xff, 0x80, 0x02, 0x02, 0, 0});
+        } else {
             const auto first = InitialA5Link(node, stop);
             if (first != LinkState::Unknown) onLink({1, 0, first});
         }

@@ -1,5 +1,6 @@
 #include "presence.hpp"
 #include "bolt.hpp"
+#include "diagnostics.hpp"
 
 #include <roapi.h>
 #include <objbase.h>
@@ -233,25 +234,36 @@ struct PresenceMonitor::State {
         });
     }
 
+    void SetState(MouseSource& item, LinkState state, bool reportsEvents) {
+        if (item.state == state && item.reportsEvents == reportsEvents) return;
+        item.state = state;
+        item.reportsEvents = reportsEvents;
+        LogEvent(L"连接 · " + item.source.name + L" · " + LinkStateLabel(item));
+    }
+
     MouseSource& Set(std::wstring id, std::wstring name, LinkState state, bool reportsEvents) {
         auto item = Find(id);
         if (item == sources.end()) {
             sources.push_back({{std::move(id), std::move(name)}, state, reportsEvents});
+            const auto& added = sources.back();
+            LogEvent(L"发现鼠标 · " + added.source.name + L" · " + LinkStateLabel(added));
             return sources.back();
         }
         if (!name.empty()) item->source.name = std::move(name);
-        item->state = state;
-        item->reportsEvents = reportsEvents;
+        SetState(*item, state, reportsEvents);
         return *item;
+    }
+
+    void SetBoltMouse(const Receiver& receiver, const BoltMouse& mouse, LinkState state,
+            const std::wstring& location) {
+        const auto label = location.empty() ? L"（Bolt）" : L"（Bolt " + location + L"）";
+        Set(BoltKey(receiver.id, mouse), L"罗技 " + mouse.name + label, state, receiver.watcher != nullptr);
     }
 
     void SetBolt(Receiver& receiver, LinkState state, bool overwrite) {
         const auto location = UsbReceiverLocation(receiver.id);
-        const auto label = location.empty() ? L"（Bolt）" : L"（Bolt " + location + L"）";
-        for (const auto& mouse : receiver.mice) {
-            Set(BoltKey(receiver.id, mouse), L"罗技 " + mouse.name + label,
-                overwrite ? state : mouse.state, receiver.watcher != nullptr);
-        }
+        for (const auto& mouse : receiver.mice)
+            SetBoltMouse(receiver, mouse, overwrite ? state : mouse.state, location);
     }
 
     void UpdateReceiver(const ReceiverUpdate& update) {
@@ -260,34 +272,42 @@ struct PresenceMonitor::State {
         });
         if (receiver == receivers.end()) return;
         if (receiver->protocol == ReceiverProtocol::MchoseA5) {
+            if (!update.event.slot) LogEvent(L"迈从接收器连接监听已中断");
             Set(radioPrefix + receiver->id, {}, update.event.state, update.event.slot != 0);
             return;
         }
         if (!update.event.slot) {
+            LogEvent(L"Bolt 连接监听已中断 · " + UsbReceiverLocation(receiver->id));
             SetBolt(*receiver, LinkState::Unknown, true);
             return;
         }
-        auto paired = std::find_if(receiver->mice.begin(), receiver->mice.end(), [&](const auto& mouse) {
-            return mouse.slot == update.event.slot && mouse.product == update.event.product;
-        });
-        if (paired == receiver->mice.end()) {
+        const auto location = UsbReceiverLocation(receiver->id);
+        LogEvent(L"Bolt 通知 · " + location + L" · 槽位 " +
+            std::to_wstring(update.event.slot) + (update.event.state == LinkState::Online ? L" · 在线" : L" · 离线"));
+        auto& mice = receiver->mice;
+        auto paired = std::lower_bound(mice.begin(), mice.end(), update.event.slot,
+            [](const auto& mouse, BYTE slot) { return mouse.slot < slot; });
+        const bool knownSlot = paired != mice.end() && paired->slot == update.event.slot;
+        if (!knownSlot || paired->product != update.event.product) {
+            // A receiver also reports other devices. A notice can only update its own slot.
             DEVINST node = 0;
             if (!Locate(receiver->id, node)) return;
-            auto recent = BoltPairedMice(node, true);
-            if (recent.empty()) return;
-            for (const auto& old : receiver->mice) {
-                const auto past = BoltKey(receiver->id, old);
-                if (std::none_of(recent.begin(), recent.end(), [&](const auto& item) {
-                        return EqualName(past, BoltKey(receiver->id, item));
-                    })) Set(past, {}, LinkState::Offline, true);
+            auto mouse = BoltPairedMouse(node, update.event.slot);
+            if (!mouse || mouse->product != update.event.product) {
+                LogEvent(L"Bolt 通知未匹配到鼠标 · " + location + L" · 槽位 " + std::to_wstring(update.event.slot));
+                return;
             }
-            receiver->mice = std::move(recent);
-            SetBolt(*receiver, LinkState::Unknown, false);
-            paired = std::find_if(receiver->mice.begin(), receiver->mice.end(), [&](const auto& mouse) {
-                return mouse.slot == update.event.slot && mouse.product == update.event.product;
-            });
+            if (knownSlot) {
+                SetBoltMouse(*receiver, *paired, LinkState::Offline, location);
+                *paired = std::move(*mouse);
+            } else {
+                paired = mice.insert(paired, std::move(*mouse));
+            }
+            const auto fallback = Find(boltPrefix + receiver->id + L"|unknown");
+            if (fallback != sources.end()) sources.erase(fallback);
         }
-        if (paired != receiver->mice.end()) Set(BoltKey(receiver->id, *paired), {}, update.event.state, true);
+        paired->state = update.event.state;
+        SetBoltMouse(*receiver, *paired, paired->state, location);
     }
 
     void UpdateBluetooth(const BluetoothUpdate& event) {
@@ -298,8 +318,9 @@ struct PresenceMonitor::State {
         if (event.failed) {
             btComplete = true;
             btFailed = true;
+            LogEvent(L"蓝牙连接监听已中断");
             for (auto& item : sources)
-                if (Prefixed(item.source.id, btPrefix)) item.state = LinkState::Unknown;
+                if (Prefixed(item.source.id, btPrefix)) SetState(item, LinkState::Unknown, item.reportsEvents);
             return;
         }
         auto id = btPrefix + event.id;
@@ -333,8 +354,8 @@ struct PresenceMonitor::State {
             const bool usb = Prefixed(key, usbPrefix);
             DEVINST node = 0;
             const bool connected = Locate(PhysicalId(key, usb ? usbPrefix : radioPrefix), node);
-            if (!connected) item.state = LinkState::Offline;
-            else if (usb) item.state = LinkState::Online;
+            if (!connected) SetState(item, LinkState::Offline, item.reportsEvents);
+            else if (usb) SetState(item, LinkState::Online, item.reportsEvents);
         }
 
         auto mice = ListMice(false);
@@ -366,7 +387,10 @@ struct PresenceMonitor::State {
                 auto watcher = std::make_unique<ReceiverLinkMonitor>();
                 if (!watcher->Start(node, protocol, [queue = inbox, id = mouse.endpoint, generation](ReceiverLinkEvent event) {
                         queue->Notify(ReceiverUpdate{id, generation, event});
-                    })) watcher.reset();
+                    })) {
+                    LogEvent(L"无线接收器连接监听启动失败 · " + mouse.name + L" · " + UsbReceiverLocation(mouse.endpoint));
+                    watcher.reset();
+                }
                 if (protocol == ReceiverProtocol::MchoseA5) {
                     const auto location = UsbReceiverLocation(mouse.endpoint);
                     Set(radioPrefix + mouse.endpoint,

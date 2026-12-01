@@ -1,12 +1,18 @@
 #include "process_monitor.hpp"
+#include "diagnostics.hpp"
 
+#include <evntrace.h>
+#include <tdh.h>
 #include <wbemidl.h>
 #include <wrl/client.h>
 #include <tlhelp32.h>
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <mutex>
 #include <new>
+#include <string_view>
+#include <thread>
 
 namespace {
 
@@ -109,10 +115,18 @@ public:
         events_.clear();
     }
 
-    std::vector<ProcessEvent> Drain(bool& failed) {
+    void RequestSnapshot() noexcept {
+        std::lock_guard lock(mutex_);
+        snapshotRequired_ = true;
+        Notify();
+    }
+
+    std::vector<ProcessEvent> Drain(bool& failed, bool& snapshotRequired) {
         std::lock_guard lock(mutex_);
         posted_ = false;
         failed = failed_;
+        snapshotRequired = snapshotRequired_;
+        snapshotRequired_ = false;
         std::vector<ProcessEvent> events;
         events.swap(events_);
         return events;
@@ -120,7 +134,7 @@ public:
 
 private:
     void Notify() {
-        if (window_ && !posted_ && (failed_ || !events_.empty()))
+        if (window_ && !posted_ && (failed_ || snapshotRequired_ || !events_.empty()))
             posted_ = PostMessageW(window_, message_, 0, 0) != FALSE;
     }
 
@@ -130,9 +144,227 @@ private:
     UINT message_;
     bool posted_ = false;
     bool failed_ = false;
+    bool snapshotRequired_ = false;
     std::vector<ProcessEvent> events_;
 };
 
+const std::wstring* MatchImage(std::wstring_view path, const std::vector<std::wstring>& names) {
+    const auto file = path.substr(path.find_last_of(L'\\') + 1);
+    const auto match = std::find_if(names.begin(), names.end(), [&](const auto& name) {
+        return CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
+            file.data(), static_cast<int>(file.size()), TRUE) == CSTR_EQUAL;
+    });
+    return match == names.end() ? nullptr : &*match;
+}
+
+const std::wstring* MatchProcessImage(DWORD pid, const std::vector<std::wstring>& names, bool& resolved) {
+    resolved = false;
+    const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return nullptr;
+    wchar_t image[32768];
+    DWORD length = ARRAYSIZE(image);
+    resolved = QueryFullProcessImageNameW(process, 0, image, &length) != FALSE;
+    CloseHandle(process);
+    return resolved ? MatchImage({image, length}, names) : nullptr;
+}
+
+class ForegroundWatch {
+public:
+    ~ForegroundWatch() { Stop(); }
+
+    void Start(const ComPtr<EventSink>& sink, const std::vector<std::wstring>& names) {
+        sink_ = sink;
+        names_ = names;
+        active_ = this;
+        hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+            OnForeground, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        if (!hook_) {
+            Stop();
+            LogEvent(L"进程监听 · 前台补查通知注册失败");
+        }
+    }
+
+    void Stop() {
+        if (active_ == this) active_ = nullptr;
+        if (hook_) UnhookWinEvent(hook_);
+        hook_ = nullptr;
+    }
+
+private:
+    static void CALLBACK OnForeground(HWINEVENTHOOK hook, DWORD, HWND window, LONG object,
+            LONG child, DWORD, DWORD) {
+        if (!active_ || hook != active_->hook_ || !window || object != OBJID_WINDOW || child != CHILDID_SELF)
+            return;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        if (!pid) return;
+        bool resolved = false;
+        const auto match = MatchProcessImage(pid, active_->names_, resolved);
+        if (!match) return;
+        try {
+            active_->sink_->Observe({true, {pid, *match}, ProcessEventSource::Foreground});
+        } catch (const std::bad_alloc&) {
+        }
+    }
+
+    static thread_local ForegroundWatch* active_;
+    HWINEVENTHOOK hook_ = nullptr;
+    ComPtr<EventSink> sink_;
+    std::vector<std::wstring> names_;
+};
+
+thread_local ForegroundWatch* ForegroundWatch::active_ = nullptr;
+
+constexpr GUID processEvents{0x3d6fa8d0, 0xfe05, 0x11d0, {0x9d, 0xda, 0, 0xc0, 0x4f, 0xd7, 0xba, 0x7c}};
+constexpr GUID lostEvents{0x6a399ae0, 0x4bc6, 0x4de9, {0x87, 0x0b, 0x36, 0x57, 0xf8, 0x94, 0x7e, 0x7e}};
+constexpr GUID mouseSwitchTrace{0x6fb89423, 0xb17d, 0x4aa0, {0xa1, 0xfb, 0x4e, 0x96, 0x39, 0xd8, 0x9f, 0x22}};
+
+bool ReadTraceId(EVENT_RECORD* event, const wchar_t* name, DWORD& value) {
+    PROPERTY_DATA_DESCRIPTOR field{};
+    field.PropertyName = reinterpret_cast<ULONGLONG>(name);
+    field.ArrayIndex = ULONG_MAX;
+    return TdhGetProperty(event, 0, nullptr, 1, &field, sizeof(value),
+        reinterpret_cast<BYTE*>(&value)) == ERROR_SUCCESS;
+}
+
+const std::wstring* MatchTraceImage(EVENT_RECORD* event, const std::vector<std::wstring>& names) {
+    PROPERTY_DATA_DESCRIPTOR field{};
+    field.PropertyName = reinterpret_cast<ULONGLONG>(L"ImageFileName");
+    field.ArrayIndex = ULONG_MAX;
+    // The classic kernel provider records ImageFileName as a null-terminated ANSI string.
+    char image[MAX_PATH * 4]{};
+    ULONG bytes = 0;
+    if (TdhGetPropertySize(event, 0, nullptr, 1, &field, &bytes) != ERROR_SUCCESS ||
+        !bytes || bytes > sizeof(image) ||
+        TdhGetProperty(event, 0, nullptr, 1, &field, bytes, reinterpret_cast<BYTE*>(image)) != ERROR_SUCCESS ||
+        image[bytes - 1] != '\0') return nullptr;
+    wchar_t wide[ARRAYSIZE(image)]{};
+    const auto length = MultiByteToWideChar(CP_ACP, 0, image, -1, wide, ARRAYSIZE(wide));
+    return length > 1 ? MatchImage({wide, static_cast<size_t>(length - 1)}, names) : nullptr;
+}
+
+class KernelWatch {
+public:
+    ~KernelWatch() { Stop(); }
+
+    ULONG Start(DWORD userSession, const ComPtr<EventSink>& sink, const std::vector<std::wstring>& names) {
+        userSession_ = userSession;
+        names_ = names;
+        sink_ = sink;
+        name_ = L"MouseSwitch.ProcessStart." + std::to_wstring(userSession);
+        auto guid = mouseSwitchTrace;
+        guid.Data1 ^= userSession;
+        auto settings = Properties();
+        settings.trace.Wnode.Guid = guid;
+        settings.trace.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        settings.trace.Wnode.ClientContext = 1;
+        settings.trace.LogFileMode = EVENT_TRACE_SYSTEM_LOGGER_MODE | EVENT_TRACE_REAL_TIME_MODE |
+            EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
+        settings.trace.EnableFlags = EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_NO_SYSCONFIG;
+        settings.trace.BufferSize = 16;
+        settings.trace.MinimumBuffers = 4;
+        settings.trace.MaximumBuffers = 64;
+        settings.trace.FlushTimer = 1;
+        TRACEHANDLE handle = 0;
+        auto attempt = settings;
+        auto result = StartTraceW(&handle, name_.c_str(), &attempt.trace);
+        if (result == ERROR_ALREADY_EXISTS) {
+            // The tray's single-instance lock means an owned session with this name can only be stale.
+            auto previous = Properties();
+            if (ControlTraceW(0, name_.c_str(), &previous.trace, EVENT_TRACE_CONTROL_QUERY) != ERROR_SUCCESS ||
+                previous.trace.Wnode.Guid != guid) return result;
+            if (ControlTraceW(0, name_.c_str(), &previous.trace, EVENT_TRACE_CONTROL_STOP) != ERROR_SUCCESS)
+                return result;
+            result = StartTraceW(&handle, name_.c_str(), &settings.trace);
+        }
+        if (result != ERROR_SUCCESS) return result;
+        session_ = handle;
+        EVENT_TRACE_LOGFILEW log{};
+        log.LoggerName = name_.data();
+        log.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        log.EventRecordCallback = OnRecord;
+        log.Context = this;
+        consumer_ = OpenTraceW(&log);
+        if (consumer_ == INVALID_PROCESSTRACE_HANDLE) {
+            result = GetLastError();
+            Stop();
+            return result;
+        }
+        try {
+            worker_ = std::thread([this, consumer = consumer_] {
+                auto trace = consumer;
+                ProcessTrace(&trace, 1, nullptr, nullptr);
+                if (!stopping_) sink_->SetStatus(WBEM_STATUS_COMPLETE, E_FAIL, nullptr, nullptr);
+            });
+        } catch (const std::system_error&) {
+            Stop();
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        return ERROR_SUCCESS;
+    }
+
+    void Stop() {
+        stopping_ = true;
+        if (consumer_ != INVALID_PROCESSTRACE_HANDLE) {
+            CloseTrace(consumer_);
+            consumer_ = INVALID_PROCESSTRACE_HANDLE;
+        }
+        if (session_) {
+            auto properties = Properties();
+            ControlTraceW(session_, name_.c_str(), &properties.trace, EVENT_TRACE_CONTROL_STOP);
+            session_ = 0;
+        }
+        if (worker_.joinable()) worker_.join();
+    }
+
+private:
+    struct TraceSettings {
+        EVENT_TRACE_PROPERTIES trace{};
+        wchar_t loggerName[128]{};
+    };
+
+    static TraceSettings Properties() {
+        TraceSettings settings{};
+        settings.trace.Wnode.BufferSize = sizeof(settings);
+        settings.trace.LoggerNameOffset = offsetof(TraceSettings, loggerName);
+        return settings;
+    }
+
+    static void WINAPI OnRecord(EVENT_RECORD* event) {
+        auto& self = *static_cast<KernelWatch*>(event->UserContext);
+        const auto& header = event->EventHeader;
+        if (header.ProviderId == lostEvents) {
+            self.sink_->RequestSnapshot();
+            return;
+        }
+        if (header.ProviderId != processEvents || header.EventDescriptor.Opcode != EVENT_TRACE_TYPE_START) return;
+        DWORD pid = 0, session = 0;
+        if (!ReadTraceId(event, L"ProcessId", pid) && !ReadTraceId(event, L"ProcessID", pid)) {
+            self.sink_->RequestSnapshot();
+            return;
+        }
+        if (!ReadTraceId(event, L"SessionId", session) && !ProcessIdToSessionId(pid, &session)) return;
+        if (session != self.userSession_) return;
+        bool resolved = false;
+        auto name = MatchProcessImage(pid, self.names_, resolved);
+        if (!resolved) name = MatchTraceImage(event, self.names_);
+        if (!name) return;
+        try {
+            self.sink_->Observe({true, {pid, *name}, ProcessEventSource::Kernel});
+        } catch (const std::bad_alloc&) {
+            self.sink_->RequestSnapshot();
+        }
+    }
+
+    DWORD userSession_ = 0;
+    std::vector<std::wstring> names_;
+    ComPtr<EventSink> sink_;
+    std::wstring name_;
+    TRACEHANDLE session_ = 0;
+    TRACEHANDLE consumer_ = INVALID_PROCESSTRACE_HANDLE;
+    std::atomic<bool> stopping_{false};
+    std::thread worker_;
+};
 
 struct ExitWait {
     ComPtr<EventSink> sink;
@@ -178,6 +410,8 @@ struct ProcessMonitor::Subscription {
     ComPtr<EventSink> sink;
     ComPtr<IWbemObjectSink> stub;
     std::vector<std::unique_ptr<ExitWait>> exits;
+    ForegroundWatch foreground;
+    KernelWatch kernel;
 };
 
 ProcessMonitor::ProcessMonitor() = default;
@@ -190,6 +424,17 @@ bool ProcessMonitor::Start(HWND window, UINT message, const std::vector<std::wst
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return false;
 
     auto next = std::make_unique<Subscription>();
+    next->sink.Attach(new (std::nothrow) EventSink(window, message));
+    if (!next->sink) return false;
+    const auto kernel = next->kernel.Start(session, next->sink, names);
+    if (kernel == ERROR_SUCCESS) {
+        LogEvent(L"进程启动通知来源 · Windows 内核 ETW");
+        next->foreground.Start(next->sink, names);
+        subscription_ = std::move(next);
+        return true;
+    }
+    LogEvent(L"内核进程通知启动失败 · " + std::to_wstring(kernel) + L" · 尝试 WMI");
+
     ComPtr<IWbemLocator> locator;
     if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
             IID_PPV_ARGS(locator.GetAddressOf()))) ||
@@ -199,8 +444,7 @@ bool ProcessMonitor::Start(HWND window, UINT message, const std::vector<std::wst
             nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE)) ||
         FAILED(CoCreateInstance(CLSID_UnsecuredApartment, nullptr, CLSCTX_LOCAL_SERVER,
             IID_PPV_ARGS(next->apartment.GetAddressOf())))) return false;
-    next->sink.Attach(new (std::nothrow) EventSink(window, message));
-    if (!next->sink || FAILED(next->apartment->CreateSinkStub(next->sink.Get(),
+    if (FAILED(next->apartment->CreateSinkStub(next->sink.Get(),
             WBEM_FLAG_UNSECAPP_CHECK_ACCESS, nullptr, next->stub.GetAddressOf()))) return false;
 
     // WMI limits the number of boolean terms in a query. Subscribe only to configured names.
@@ -214,6 +458,8 @@ bool ProcessMonitor::Start(HWND window, UINT message, const std::vector<std::wst
             return false;
         }
     }
+    next->foreground.Start(next->sink, names);
+    LogEvent(L"进程启动通知来源 · WMI");
     subscription_ = std::move(next);
     // Drain notifications that arrived while the STA was making the subscription calls.
     PostMessageW(window, message, 0, 0);
@@ -223,8 +469,10 @@ bool ProcessMonitor::Start(HWND window, UINT message, const std::vector<std::wst
 void ProcessMonitor::Stop() {
     auto current = std::move(subscription_);
     if (!current) return;
+    current->foreground.Stop();
     current->sink->Disconnect();
-    current->service->CancelAsyncCall(current->stub.Get());
+    current->kernel.Stop();
+    if (current->service && current->stub) current->service->CancelAsyncCall(current->stub.Get());
 }
 
 bool ProcessMonitor::WatchExit(const RunningProcess& process) {
@@ -244,10 +492,11 @@ bool ProcessMonitor::WatchExit(const RunningProcess& process) {
     return true;
 }
 
-std::vector<ProcessEvent> ProcessMonitor::Drain(bool& failed) {
+std::vector<ProcessEvent> ProcessMonitor::Drain(bool& failed, bool& snapshotRequired) {
     failed = false;
+    snapshotRequired = false;
     if (!subscription_) return {};
-    auto events = subscription_->sink->Drain(failed);
+    auto events = subscription_->sink->Drain(failed, snapshotRequired);
     for (const auto& event : events) {
         if (event.started) continue;
         const auto& exits = subscription_->exits;
